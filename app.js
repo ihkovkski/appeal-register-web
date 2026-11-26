@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { initializeFirestore, persistentLocalCache, collection, doc, getDoc, getDocs, setDoc, addDoc, deleteDoc,
-  onSnapshot, serverTimestamp, query, limit }
+  onSnapshot, serverTimestamp, query, limit, writeBatch }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig, ORG_NAME } from "./firebase-config.js";
 
@@ -154,6 +154,7 @@ function startApp() {
   $("meRole").textContent = ROLE_TH[me.role] || me.role;
   $("addBtn").hidden = !canEdit();
   $("membersBtn").hidden = !isAdmin();
+  $("importBtn").hidden = !isAdmin();
   $("notice").hidden = canEdit();
   $("notice").textContent = canEdit() ? "" : "บัญชีนี้ดูทะเบียนได้อย่างเดียว ติดต่อผู้ดูแลหากต้องการบันทึกเรื่อง";
   renderAll();
@@ -411,6 +412,46 @@ $("exportBtn").onclick = () => {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 };
+
+// ---------- นำเข้าข้อมูลจากไฟล์ JSON (ผู้ดูแล) ----------
+// ไฟล์เป็นอาร์เรย์ของเรื่อง ฟิลด์ตาม FIELDS + status, result, links (เช่น import/2569_appeals.json)
+// ข้ามเรื่องที่มีอยู่แล้ว (ปีงบ + ครั้งที่ประชุม + ลำดับเรื่องตรงกัน) จึงกดนำเข้าซ้ำได้โดยไม่เกิดข้อมูลซ้ำ
+$("importBtn").onclick = () => { if (!loaded) { toast("รอโหลดทะเบียนให้เสร็จก่อน"); return; } $("importFile").click(); };
+$("importFile").addEventListener("change", async e => {
+  const file = e.target.files[0]; e.target.value = "";
+  if (!file || !isAdmin()) return;
+  let data;
+  try { data = JSON.parse(await file.text()); } catch { toast("อ่านไฟล์ไม่ได้ ต้องเป็นไฟล์ JSON"); return; }
+  if (!Array.isArray(data)) { toast("รูปแบบไฟล์ไม่ถูกต้อง (ต้องเป็นรายการเรื่อง)"); return; }
+  const key = r => r.meetingNo && r.agendaNo ? `${Number(r.fy)}|${String(r.meetingNo).trim()}|${String(r.agendaNo).trim()}` : null;
+  const have = new Set(items.map(key).filter(Boolean));
+  const fresh = data.filter(r => r && String(r.project || "").trim() && Number(r.fy) && !have.has(key(r)));
+  if (!fresh.length) { toast("ไม่มีเรื่องใหม่ให้นำเข้า"); return; }
+  if (!confirm(`นำเข้า ${fresh.length} เรื่อง จากไฟล์ ${file.name}\n(ข้าม ${data.length - fresh.length} เรื่องที่มีอยู่แล้วหรือข้อมูลไม่ครบ)`)) return;
+  const seqOf = {};
+  const recs = fresh.map(r => {
+    const rec = {}; FIELDS.forEach(f => rec[f] = String(r[f] ?? "").trim());
+    rec.fy = parseInt(rec.fy, 10);
+    seqOf[rec.fy] = (seqOf[rec.fy] ?? nextSeq(rec.fy) - 1) + 1; rec.seq = seqOf[rec.fy];
+    rec.status = stOf(r.status) ? r.status : "";
+    rec.result = rsOf(r.result) ? r.result : "";
+    DOC_SLOTS.forEach(d => rec[d.k] = safeUrl(rec[d.k]));
+    rec.links = (Array.isArray(r.links) ? r.links : []).filter(l => safeUrl(l?.url)).map(l => ({ label: String(l.label || "เอกสาร"), url: safeUrl(l.url) }));
+    rec.createdBy = rec.updatedBy = me.user; rec.createdAt = rec.updatedAt = serverTimestamp();
+    return rec;
+  });
+  const btn = $("importBtn"); btn.disabled = true;
+  let done = 0;
+  try {
+    for (let i = 0; i < recs.length; i += 400) {
+      const b = writeBatch(db);
+      recs.slice(i, i + 400).forEach(rec => b.set(doc(collection(db, "appeals")), rec));
+      await b.commit(); done += Math.min(400, recs.length - i);
+    }
+    toast(`นำเข้าแล้ว ${done} เรื่อง`);
+  } catch (err) { toast(`นำเข้าได้ ${done} เรื่อง แล้วหยุด: ${errText(err)}`); }
+  finally { btn.disabled = false; }
+});
 
 // ---------- จัดการผู้ใช้ (ผู้ดูแล) ----------
 function renderMembers() {
